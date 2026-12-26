@@ -5,9 +5,12 @@
 set -e
 
 echo "=== [1/4] Android 14 Boot & Version Verification ==="
+# إصلاح نهايات الأسطر CRLF لأي سكربت داخل مجلد scripts تلقائياً
+sed -i 's/\r$//' ./scripts/*.sh 2>/dev/null || true
 chmod +x ./scripts/*.sh 2>/dev/null || true
+
 adb devices
-export ANDROID_SERIAL=$(adb devices | grep -m 1 'emulator-' | awk '{print $1}')
+export ANDROID_SERIAL=$(adb devices | grep -m 1 'emulator-' | awk '{print $1}' || true)
 echo "Using Android Device: ${ANDROID_SERIAL:-default}"
 
 SDK_VER=$(adb shell getprop ro.build.version.sdk 2>/dev/null | tr -d '\r')
@@ -33,6 +36,7 @@ echo "[PASS] Android 14 (API 34) verified successfully!"
 # 2. Fast Tap script
 echo "=== [2/4] Setting Up Fast Tap Acceleration Script ==="
 if [ -f "./scripts/fast_tap.sh" ]; then
+    sed -i 's/\r$//' ./scripts/fast_tap.sh 2>/dev/null || true
     chmod +x ./scripts/fast_tap.sh
     adb push ./scripts/fast_tap.sh /data/local/tmp/fast_tap.sh
     adb shell chmod +x /data/local/tmp/fast_tap.sh
@@ -42,6 +46,7 @@ fi
 # 3. Setup & Launch Official Scrcpy v2.4 Server
 echo "=== [3/4] Setting Up Official Scrcpy v2.4 Server ==="
 if [ -f "./scripts/setup_scrcpy.sh" ]; then
+    sed -i 's/\r$//' ./scripts/setup_scrcpy.sh 2>/dev/null || true
     chmod +x ./scripts/setup_scrcpy.sh
     ./scripts/setup_scrcpy.sh
     echo "[PASS] scrcpy-server v2.4 launched on port 27183."
