@@ -150,8 +150,10 @@ jobs:
           echo "OPENVPN_CONFIG_DIR=/etc/openvpn/pia" >> $GITHUB_ENV
           echo "OPENVPN_AUTH_FILE=/etc/openvpn/auth.txt" >> $GITHUB_ENV
 
-      - name: Make Scripts Executable
-        run: chmod +x ./scripts/*.sh
+      - name: Fix Line Endings & Make Scripts Executable
+        run: |
+          find ./scripts -type f -name "*.sh" -exec sed -i 's/\r$//' {} + 2>/dev/null || true
+          chmod +x ./scripts/*.sh
 
       - name: Create AVD & Run Android 14 Automation
         uses: reactivecircus/android-emulator-runner@v2
@@ -163,7 +165,10 @@ jobs:
           force-avd-creation: false
           emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -camera-back none
           disable-animations: true
-          script: ./scripts/run_emulator_session.sh
+          script: |
+            find ./scripts -type f -name "*.sh" -exec sed -i 's/\r$//' {} + 2>/dev/null || true
+            chmod +x ./scripts/*.sh
+            bash ./scripts/run_emulator_session.sh
         env:
           RUNNER_INDEX: ${{ matrix.runner_id }}
           STREAM_URL: ${{ github.event.inputs.stream_url }}
