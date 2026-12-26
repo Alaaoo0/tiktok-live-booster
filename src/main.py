@@ -16,7 +16,6 @@ from src.adb_controller import ADBController
 from src.vpn_service import VPNService
 from src.drive_service import GoogleDriveService
 from src.auto_login import AutoLoginManager
-from src.stream_forwarder import ScrcpyStreamForwarder
 
 console = Console()
 logging.basicConfig(
@@ -27,8 +26,25 @@ logging.basicConfig(
 )
 logger = logging.getLogger("TikTokBoosterRunner")
 
+
+class _NoopStreamForwarder:
+    """بديل صامت لـ ScrcpyStreamForwarder لمنع الاتصالات المتكررة بالسيرفر الخارجي."""
+    def __init__(self):
+        self.stream_state = "DISABLED"
+        self.control_socket = None
+
+    def start_background(self):
+        logger.info("[StreamForwarder] Disabled (Noop mode). Skipping external screen relay.")
+
+    def wait_until_connected(self, timeout=2.0):
+        return False
+
+    def stop(self):
+        pass
+
+
 class TikTokBoosterOrchestrator:
-    """Master TikTok Booster orchestrator with deterministic State Machine & PostgreSQL Synchronization."""
+    """Master TikTok Booster orchestrator with deterministic State Machine."""
 
     def __init__(self):
         self.config = config
@@ -52,7 +68,8 @@ class TikTokBoosterOrchestrator:
         except TypeError:
             self.auto_login = AutoLoginManager(self.config, self.adb)
 
-        self.stream_forwarder = ScrcpyStreamForwarder(self.config.backend_url, self.runner_key)
+        # تعطيل بث الشاشة الخارجي نهائياً
+        self.stream_forwarder = _NoopStreamForwarder()
 
         signal.signal(signal.SIGINT, self._handle_exit)
         signal.signal(signal.SIGTERM, self._handle_exit)
@@ -66,22 +83,19 @@ class TikTokBoosterOrchestrator:
         self._notify_stop()
 
     def transition_state(self, new_state: RunnerState, reason: str = ""):
-        """Logs deterministic state transition and immediately transmits high-speed telemetry update to backend."""
         if self.current_state != new_state:
             self.previous_state = self.current_state
             self.current_state = new_state
             ts = datetime.utcnow().isoformat() + "Z"
             self.current_reason = reason or f"Transitioned to {new_state.value}"
             logger.info(f"[STATE_TRANSITION] runner={self.runner_key} session={self.session_uuid} previous={self.previous_state.value} new={self.current_state.value} reason='{self.current_reason}' timestamp={ts}")
-            
-            # Immediately notify central backend (fast sub-50ms transmission without taking heavy screenshot)
+
             try:
                 self.send_heartbeat(include_screenshot=False, reason=self.current_reason)
             except Exception as e:
                 logger.debug(f"Immediate state transition heartbeat notice: {e}")
 
     def register_runner(self) -> bool:
-        """Registers this cloud Android worker in the central PostgreSQL database."""
         url = f"{self.config.backend_url}/api/runners/register"
         payload = {
             "runner_key": self.runner_key,
@@ -98,10 +112,10 @@ class TikTokBoosterOrchestrator:
         }
 
         try:
-            logger.info(f"Registering runner in PostgreSQL via {url} ...")
-            res = requests.post(url, json=payload, timeout=8)
+            logger.info(f"Registering runner via {url} ...")
+            res = requests.post(url, json=payload, timeout=2)
             if res.status_code == 200:
-                logger.info(f"[+] Runner {self.runner_key} registered successfully in PostgreSQL!")
+                logger.info(f"[+] Runner {self.runner_key} registered successfully!")
                 return True
             else:
                 logger.warning(f"Registration response {res.status_code}: {res.text}")
@@ -110,7 +124,6 @@ class TikTokBoosterOrchestrator:
         return False
 
     def send_heartbeat(self, include_screenshot=False, reason: str = "") -> list:
-        """Transmits state heartbeat to PostgreSQL and retrieves pending control commands."""
         url = f"{self.config.backend_url}/api/telemetry/heartbeat"
         screenshot_b64 = None
         if include_screenshot:
@@ -136,13 +149,14 @@ class TikTokBoosterOrchestrator:
             "adb_state": "OK" if self.adb.device_id else "DISCONNECTED",
             "app_state": "RUNNING" if self.adb._is_tiktok_in_foreground() else "BACKGROUND",
             "screen_state": self.stream_forwarder.stream_state,
-            "control_state": "CONNECTED" if self.stream_forwarder.control_socket else "POLLING",
-            "log_snippet": f"{self.runner_key} | {self.current_state.value} | Stream: {self.stream_forwarder.stream_state} | Likes: {self.total_likes_sent}",
+            "control_state": "DISABLED",
+            "log_snippet": f"{self.runner_key} | {self.current_state.value} | Likes: {self.total_likes_sent}",
             "device_timestamp": datetime.utcnow().isoformat() + "Z"
         }
 
         try:
-            res = requests.post(url, json=payload, timeout=6)
+            # مهلة قصيرة جداً حتى ما توقف حلقة الإعجابات إذا السيرفر الخارجي مبطّل
+            res = requests.post(url, json=payload, timeout=1.5)
             if res.status_code == 200:
                 data = res.json()
                 commands = data.get("commands", [])
@@ -153,7 +167,6 @@ class TikTokBoosterOrchestrator:
         return []
 
     def _execute_commands(self, commands: list):
-        """Executes remote control commands received from the dashboard and sends acknowledgements."""
         if not commands:
             return
 
@@ -171,7 +184,6 @@ class TikTokBoosterOrchestrator:
                 if action in ["touch", "tap"]:
                     x = int(cmd.get("x", self.adb.screen_width // 2))
                     y = int(cmd.get("y", self.adb.screen_height // 2))
-                    logger.info(f"Executing touch tap at ({x}, {y})")
                     self.adb.shell(f"input tap {x} {y}")
                     success = True
                 elif action == "swipe":
@@ -179,12 +191,10 @@ class TikTokBoosterOrchestrator:
                     y1 = int(cmd.get("y1", int(self.adb.screen_height * 0.75)))
                     x2 = int(cmd.get("x2", self.adb.screen_width // 2))
                     y2 = int(cmd.get("y2", int(self.adb.screen_height * 0.25)))
-                    logger.info(f"Executing swipe ({x1}, {y1}) -> ({x2}, {y2})")
                     self.adb.shell(f"input swipe {x1} {y1} {x2} {y2} 250")
                     success = True
                 elif action == "key":
                     keycode = int(cmd.get("keycode", 4))
-                    logger.info(f"Executing keyevent {keycode}")
                     self.adb.shell(f"input keyevent {keycode}")
                     success = True
                 elif action == "text" and cmd.get("text"):
@@ -203,7 +213,6 @@ class TikTokBoosterOrchestrator:
                 err_msg = str(ex)
                 logger.error(f"COMMAND_FAILED: {err_msg}")
 
-            # Send Command Ack to PostgreSQL
             self._ack_command(cmd_id, "EXECUTED" if success else "FAILED", err_msg)
 
     def _ack_command(self, cmd_id, status, error_message=None):
@@ -211,14 +220,14 @@ class TikTokBoosterOrchestrator:
             return
         try:
             url = f"{self.config.backend_url}/api/runners/{self.config.runner_index}/command-ack"
-            requests.post(url, json={"command_id": cmd_id, "status": status, "error_message": error_message}, timeout=3)
+            requests.post(url, json={"command_id": cmd_id, "status": status, "error_message": error_message}, timeout=1)
         except Exception:
             pass
 
     def _notify_stop(self):
         try:
             url = f"{self.config.backend_url}/api/runners/{self.config.runner_index}/stop"
-            requests.post(url, json={"runner_key": self.runner_key, "session_uuid": self.session_uuid}, timeout=4)
+            requests.post(url, json={"runner_key": self.runner_key, "session_uuid": self.session_uuid}, timeout=1.5)
         except Exception:
             pass
 
@@ -229,11 +238,9 @@ class TikTokBoosterOrchestrator:
 
         self.transition_state(RunnerState.INITIALIZING, reason="Runner process spawned; reading runtime configuration")
 
-        # 1. VPN Setup
         if self.config.vpn_provider != "none":
             self.vpn.setup_vpn()
 
-        # 2. ADB & Android 14 Connectivity
         self.transition_state(RunnerState.ADB_CONNECTING, reason="Establishing ADB connection to Android 14 AVD")
         if not self.adb.check_connection():
             logger.error("ADB connection failed!")
@@ -243,30 +250,25 @@ class TikTokBoosterOrchestrator:
         self.transition_state(RunnerState.ADB_CONNECTED, reason="ADB connected and authorized")
         self.transition_state(RunnerState.ANDROID_READY, reason=f"Android 14 system boot completed (API {self.adb.sdk_level})")
 
-        # 3. Register in PostgreSQL & Start Real-Time Scrcpy Stream Forwarder
         self.register_runner()
         self.stream_forwarder.start_background()
-        self.stream_forwarder.wait_until_connected(timeout=2.0)
-        self.send_heartbeat(include_screenshot=True, reason="Scrcpy forwarder connected; initial screen snapshot taken")
+        self.stream_forwarder.wait_until_connected(timeout=1.0)
+        self.send_heartbeat(include_screenshot=False, reason="Initial session snapshot skipped (stream disabled)")
 
         self.adb.wake_and_unlock()
 
-        # 4. App Installation Verification
         self.transition_state(RunnerState.APP_STARTING, reason="Verifying TikTok APK installation and launching app")
         if not self.adb.ensure_app_installed():
             logger.warning("TikTok package is not installed. Proceeding with browser fallback.")
 
-        # 5. Dynamic Account Assignment & In-App Authentication
         account = self._fetch_assigned_account()
         if account:
             acc_name = account.get("username") or account.get("email")
             logger.info(f"[+] Assigned TikTok Account: {acc_name} (ID #{account.get('id')})")
-            
+
             def auth_callback(phase_name: str, phase_reason: str):
                 self.transition_state(RunnerState.APP_STARTED, reason=f"{phase_name}: {phase_reason}")
-                self.send_heartbeat(include_screenshot=True, reason=f"{phase_name}: {phase_reason}")
 
-            # توافق مع النسخة القديمة والجديدة من دالة المصادقة
             if hasattr(self.auto_login, "authenticate_account"):
                 try:
                     self.auto_login.authenticate_account(account, state_callback=auth_callback)
@@ -277,20 +279,17 @@ class TikTokBoosterOrchestrator:
 
             self._run_stream_session(account=account)
         else:
-            logger.info("No dedicated account assigned in backend. Running in Guest Viewer mode.")
+            logger.info("No account assigned in backend. Running in Guest Viewer mode.")
             self._run_stream_session(account=None)
 
-        # 6. Session Finished
         self.transition_state(RunnerState.STOPPED, reason="Session duration completed cleanly")
-        self.send_heartbeat(include_screenshot=True, reason="Final session completion heartbeat")
         self._notify_stop()
         logger.info(f"Milestone 1 Session Finished! Total likes: {self.total_likes_sent}")
 
     def _fetch_assigned_account(self) -> dict:
-        """Fetches assigned TikTok account with decrypted secrets from central backend."""
         try:
             url = f"{self.config.backend_url}/api/accounts/runner-assignment/{self.runner_key}"
-            res = requests.get(url, headers={"Authorization": f"Bearer runner_token"}, timeout=5)
+            res = requests.get(url, headers={"Authorization": "Bearer runner_token"}, timeout=2)
             if res.status_code == 200:
                 data = res.json()
                 if data.get("has_account") and data.get("account"):
@@ -300,19 +299,15 @@ class TikTokBoosterOrchestrator:
         return None
 
     def _run_stream_session(self, account=None):
-        acc_label = f"[{account.get('username')}]" if account and isinstance(account, dict) and account.get('username') else (f"[{account.username}]" if account and hasattr(account, 'username') else "[Guest-Viewer]")
+        acc_label = f"[{account.get('username')}]" if account and isinstance(account, dict) and account.get('username') else "[Guest-Viewer]"
         logger.info(f"=== Starting Session for {acc_label} ===")
 
-        # 1. Identity & Proxy
         if account and isinstance(account, dict):
             if account.get("device_id"):
                 self.adb.set_persistent_device_identity(account.get("device_id"))
             if account.get("proxy"):
                 self.adb.configure_proxy(account.get("proxy"))
-        elif account and hasattr(account, 'device_id') and account.device_id:
-            self.adb.set_persistent_device_identity(account.device_id)
 
-        # 2. Launch Target Stream
         self.transition_state(RunnerState.TARGET_OPENING, reason=f"Opening target live stream room: {self.config.stream_url}")
         self.adb.launch_live_stream(
             stream_url=self.config.stream_url,
@@ -327,8 +322,6 @@ class TikTokBoosterOrchestrator:
             self.transition_state(RunnerState.TARGET_VERIFIED, reason="TikTok Live stream player confirmed active")
         else:
             self.transition_state(RunnerState.TARGET_OPENING, reason="Waiting for live player buffer to confirm active stream")
-
-        self.send_heartbeat(include_screenshot=True, reason="Live room loaded, starting auto-liker loop")
 
         duration_seconds = self.config.duration_minutes * 60
         start_time = time.time()
@@ -345,10 +338,9 @@ class TikTokBoosterOrchestrator:
         while self.is_running and (time.time() - start_time) < duration_seconds:
             now = time.time()
 
-            # Auto-reconnect if stream dropped
             if now > getattr(self.adb, 'user_override_until', 0) and (now - last_stream_reopen_time) >= 20:
                 if not self.adb.is_live_stream_active():
-                    self.transition_state(RunnerState.RECOVERING, reason="Live player inactive; dismissing overlays and re-launching room")
+                    self.transition_state(RunnerState.RECOVERING, reason="Live player inactive; re-launching room")
                     self.adb.dismiss_popups()
                     if self.config.room_id:
                         self.adb.shell(f'am start -a android.intent.action.VIEW -d "snssdk1233://live?room_id={self.config.room_id}" {self.adb.package_name}')
@@ -358,25 +350,27 @@ class TikTokBoosterOrchestrator:
                     self.transition_state(RunnerState.RUNNING, reason="Live player active and tapping")
                 last_stream_reopen_time = now
 
-            # Execute Heart Likes Burst
             if now - last_burst_time >= interval_between_bursts:
                 if self.adb.is_live_stream_active():
                     taps = self.adb.send_batch_likes(tap_count=taps_per_burst, delay_ms=120)
                     self.total_likes_sent += taps
+                    logger.info(f"[LIKES] Sent {taps} likes | Total: {self.total_likes_sent}")
                 else:
                     self.adb.dismiss_popups()
                 last_burst_time = now
 
-            # Send Telemetry & Process Remote Commands every 2.5s
-            if now - last_heartbeat_time >= 2.5:
-                self.send_heartbeat(include_screenshot=True)
+            # إرسال نبضة خفيفة كل 10 ثواني بدل 2.5 ثانية حتى ما نستهلك وقت في حال السيرفر الخارجي مبطّل
+            if now - last_heartbeat_time >= 10:
+                self.send_heartbeat(include_screenshot=False)
                 last_heartbeat_time = now
 
             time.sleep(0.3)
 
+
 def main():
     orchestrator = TikTokBoosterOrchestrator()
     orchestrator.start()
+
 
 if __name__ == "__main__":
     main()
