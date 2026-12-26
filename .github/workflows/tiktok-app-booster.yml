@@ -39,7 +39,7 @@ on:
 jobs:
   generate-matrix:
     name: Generate Runner Matrix
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
     steps:
@@ -92,7 +92,7 @@ jobs:
   launch-mobile-viewers:
     needs: generate-matrix
     name: Milestone 1 Android 14 Runner #${{ matrix.runner_id }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
@@ -122,6 +122,12 @@ jobs:
             echo "KVM is enabled and accessible"
           fi
 
+      - name: Disable Vulkan & Configure SwiftShader for Headless Emulator
+        run: |
+          mkdir -p ~/.android
+          echo "Vulkan = off" > ~/.android/advancedFeatures.ini
+          echo "GLDirectMem = on" >> ~/.android/advancedFeatures.ini
+
       - name: Set up Android SDK & Gradle Cache
         uses: actions/cache@v4
         id: avd-cache
@@ -129,7 +135,7 @@ jobs:
           path: |
             ~/.android/avd/*
             ~/.android/adb*
-          key: avd-34-x86_64-v2
+          key: avd-34-x86_64-v3
 
       - name: Install OpenVPN & Download PIA Configs
         if: ${{ github.event.inputs.vpn_provider == 'pia' }}
@@ -161,7 +167,7 @@ jobs:
           arch: x86_64
           avd-name: TikTok_Booster_14_${{ matrix.runner_id }}
           force-avd-creation: false
-          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -camera-back none
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader -feature -Vulkan -camera-back none
           disable-animations: true
           script: |
             find ./scripts -type f -name "*.sh" -exec sed -i 's/\r$//' {} + 2>/dev/null || true
