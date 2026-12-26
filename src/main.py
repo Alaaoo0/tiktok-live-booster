@@ -45,7 +45,13 @@ class TikTokBoosterOrchestrator:
         self.adb = ADBController(self.config)
         self.vpn = VPNService(self.config)
         self.drive = GoogleDriveService(self.config)
-        self.auto_login = AutoLoginManager(self.config, self.adb, self.drive, self.sheet_service)
+
+        # توافق مع النسخة القديمة والجديدة من AutoLoginManager
+        try:
+            self.auto_login = AutoLoginManager(self.config, self.adb, self.drive, self.sheet_service)
+        except TypeError:
+            self.auto_login = AutoLoginManager(self.config, self.adb)
+
         self.stream_forwarder = ScrcpyStreamForwarder(self.config.backend_url, self.runner_key)
 
         signal.signal(signal.SIGINT, self._handle_exit)
@@ -260,7 +266,15 @@ class TikTokBoosterOrchestrator:
                 self.transition_state(RunnerState.APP_STARTED, reason=f"{phase_name}: {phase_reason}")
                 self.send_heartbeat(include_screenshot=True, reason=f"{phase_name}: {phase_reason}")
 
-            self.auto_login.authenticate_account(account, state_callback=auth_callback)
+            # توافق مع النسخة القديمة والجديدة من دالة المصادقة
+            if hasattr(self.auto_login, "authenticate_account"):
+                try:
+                    self.auto_login.authenticate_account(account, state_callback=auth_callback)
+                except TypeError:
+                    self.auto_login.authenticate_account(account)
+            elif hasattr(self.auto_login, "login"):
+                self.auto_login.login(account)
+
             self._run_stream_session(account=account)
         else:
             logger.info("No dedicated account assigned in backend. Running in Guest Viewer mode.")
@@ -366,4 +380,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
